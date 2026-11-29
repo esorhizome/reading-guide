@@ -1,5 +1,5 @@
 # =====================================================================
-#  ReadingGuide.ps1  (v1.1)  -  an on-screen reading strip for Windows
+#  ReadingGuide.ps1  (v1.2)  -  an on-screen reading strip for Windows
 #  (c) 2026 Sarah Clemencia Gomes (esorhizome) - CC BY 4.0 (creativecommons.org/licenses/by/4.0)
 # =====================================================================
 #  The digital version of laying a thin cut of paper against the line
@@ -24,6 +24,11 @@
 #       fixes either. (This replaces turning "Guide on" off and on.)
 #    6. The settings panel can be dark: match Windows, always dark,
 #       always light, or light by day / dark by night.
+#    7. NEW in v1.2: the panel (titled "rhombo-ReadGuide") has a very
+#       dim wireframe golden rhombohedron, lying on its side, turning
+#       slowly behind it -
+#       about one turn a minute. It stays still if Windows' "Show
+#       animations" is off, and is left out in high contrast.
 #
 #  What it deliberately does NOT do:
 #    - It never reads your screen. It only draws over it.
@@ -103,7 +108,7 @@ $script:LastGuard    = [DateTime]::UtcNow
 $script:LastRebuild  = [DateTime]::MinValue
 # Windows ReadingGuide never fights for the top spot: ScreenTint's veil
 # and panel. (The strip sitting under the tint keeps both apps steady.)
-$script:Friends      = [string[]]@('ScreenTint overlay', 'ScreenTint')
+$script:Friends      = [string[]]@('ScreenTint overlay', 'ScreenTint', 'cubocta-ScreenTint')
 
 # Default settings (used where settings.json is missing or invalid)
 $script:S = @{
@@ -134,7 +139,11 @@ Add-Type -AssemblyName System.Drawing
 # Native helpers: window styles, topmost, DPI, hotkeys.
 # All plain user32 calls - the same ones every desktop app uses.
 if (-not ('ReadingGuide.Native' -as [type])) {
-Add-Type -ReferencedAssemblies 'System.Windows.Forms','System' -TypeDefinition @"
+# (Accessibility is the .NET Framework's screen-reader assembly; the
+#  panel's sliders use it to report their value to Narrator and others.)
+$rgRefs = @('System.Windows.Forms', 'System', 'System.Drawing',
+    [System.Reflection.Assembly]::Load('Accessibility, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a').Location)
+Add-Type -ReferencedAssemblies $rgRefs -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 namespace ReadingGuide {
@@ -204,6 +213,247 @@ namespace ReadingGuide {
       base.WndProc(ref m);
     }
     public void Dispose() { DestroyHandle(); }
+  }
+  // Settings window with WS_EX_COMPOSITED: Windows paints the whole panel
+  // off-screen in one pass, so the moving background never flickers.
+  public class CompositedForm : System.Windows.Forms.Form {
+    protected override System.Windows.Forms.CreateParams CreateParams {
+      get { var cp = base.CreateParams; cp.ExStyle |= 0x02000000; return cp; }
+    }
+  }
+
+  // The panel's backdrop: a large, very dim wireframe golden
+  // rhombohedron (the tall kind: its six faces are golden rhombi),
+  // lying tipped on its side, turning slowly around the vertical axis.
+  // Purely decorative - it draws a few lines and nothing else.
+  public class RhomboPanel : System.Windows.Forms.FlowLayoutPanel {
+    static readonly double[][] V = new double[8][];
+    static readonly int[][] E;
+    static readonly double R;          // distance from the centre to the farthest corner
+    static RhomboPanel() {
+      // Three equal edge vectors around the vertical axis, each pair
+      // meeting at the golden angle: cos = 1/sqrt(5) (about 63.4 degrees).
+      double cosT = 1 / Math.Sqrt(5);
+      double c2 = (2 * cosT + 1) / 3, cp = Math.Sqrt(c2), sp = Math.Sqrt(1 - c2);
+      var g = new double[3][];
+      for (int i = 0; i < 3; i++) {
+        double a = 2 * Math.PI * i / 3;
+        g[i] = new[] { sp * Math.Cos(a), cp, sp * Math.Sin(a) };
+      }
+      // Corners: every sum of a subset of the three vectors, centred,
+      // then tipped over (about 78 degrees) so the long axis lies sideways.
+      double tip = Math.PI / 2.3, ct = Math.Cos(tip), st = Math.Sin(tip);
+      double r = 0;
+      for (int m = 0; m < 8; m++) {
+        var q = new double[3];
+        for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++)
+          q[k] += (((m >> i) & 1) - 0.5) * g[i][k];
+        var p = new[] { q[0]*ct - q[1]*st, q[0]*st + q[1]*ct, q[2] };
+        V[m] = p;
+        r = Math.Max(r, Math.Sqrt(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]));
+      }
+      R = r;
+      // Edges: corners that differ by exactly one vector - 12 of them.
+      var el = new System.Collections.Generic.List<int[]>();
+      for (int m = 0; m < 8; m++) for (int i = 0; i < 3; i++)
+        if (((m >> i) & 1) == 0) el.Add(new[] { m, m | (1 << i) });
+      E = el.ToArray();
+    }
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref bool value, uint ini);
+
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer();
+    readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    bool show = true;
+    public bool ShowFigure {             // off in high contrast
+      get { return show; }
+      set { show = value; UpdateTimer(); Invalidate(true); }
+    }
+    public double Period     = 60;     // seconds per full turn
+    public int    Depth      = 12;     // how far (0-255) the nearest lines step away from the background
+
+    public RhomboPanel() {
+      SetStyle(System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer
+             | System.Windows.Forms.ControlStyles.AllPaintingInWmPaint
+             | System.Windows.Forms.ControlStyles.ResizeRedraw, true);
+      tick.Interval = 33;   // about 30 frames a second
+      tick.Tick += delegate { if (Visible && show) Invalidate(true); };
+    }
+
+    // Windows' "Show animations" switch (Settings > Accessibility > Visual
+    // effects). When it's off the figure stays still.
+    static bool AnimationsOn() {
+      bool on = true;
+      try { if (!SystemParametersInfo(0x1042, 0, ref on, 0)) on = true; } catch { on = true; }
+      return on;
+    }
+
+    void UpdateTimer() {
+      if (Visible && show && AnimationsOn()) tick.Start(); else tick.Stop();
+    }
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); UpdateTimer(); }
+
+    protected override void Dispose(bool disposing) {
+      if (disposing) { tick.Stop(); tick.Dispose(); }
+      base.Dispose(disposing);
+    }
+
+    protected override void OnPaintBackground(System.Windows.Forms.PaintEventArgs e) {
+      base.OnPaintBackground(e);
+      if (!show || Period <= 0) return;
+      var g = e.Graphics;
+      float w = ClientSize.Width, h = ClientSize.Height;
+      if (w < 2 || h < 2) return;
+      double sc = 2.6 * Math.Max(w, h) / 2.0 / R;   // 2.6x: the body overfills the panel, so mostly edges cross it
+      double cx = w / 2.0, cy = h / 2.0;
+      double t = tick.Enabled ? clock.Elapsed.TotalSeconds : 0;
+      double yaw = t * 2 * Math.PI / Period + 0.35, tilt = 0.28;
+      double cyw = Math.Cos(yaw), syw = Math.Sin(yaw), ct = Math.Cos(tilt), st = Math.Sin(tilt);
+      var px = new double[8]; var py = new double[8]; var pz = new double[8];
+      for (int n = 0; n < 8; n++) {
+        var v = V[n];
+        double x1 = v[0]*cyw + v[2]*syw, z1 = -v[0]*syw + v[2]*cyw;
+        px[n] = cx + x1 * sc;
+        py[n] = cy - (v[1]*ct - z1*st) * sc;
+        pz[n] = v[1]*st + z1*ct;
+      }
+      var bg = BackColor;
+      int dir = bg.GetBrightness() < 0.5f ? 1 : -1;        // lighter on dark, darker on light
+      float pw = Math.Max(1f, g.DpiX / 96f);
+      var old = g.SmoothingMode;
+      g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+      foreach (var ed in E) {
+        double z = (pz[ed[0]] + pz[ed[1]]) / 2 / R;   // -1 far .. +1 near
+        double m = 0.55 + 0.45 * (z + 1) / 2;                     // far edges fade further
+        int d = (int)Math.Round(dir * Depth * m);
+        var col = System.Drawing.Color.FromArgb(Clamp(bg.R + d), Clamp(bg.G + d), Clamp(bg.B + d));
+        using (var pen = new System.Drawing.Pen(col, pw))
+          g.DrawLine(pen, (float)px[ed[0]], (float)py[ed[0]], (float)px[ed[1]], (float)py[ed[1]]);
+      }
+      g.SmoothingMode = old;
+    }
+    static int Clamp(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+  }
+
+  // A plain slider that, unlike the standard one, can let the background
+  // show through. Same properties as TrackBar for what this script uses.
+  // Keys: Left/Down and Right/Up step, Page Up/Down jump, Home/End = ends.
+  public class ThinSlider : System.Windows.Forms.Control {
+    int min = 0, max = 100, val = 0;
+    bool dragging;
+    public int SmallChange = 1, LargeChange = 5, TickFrequency = 5;
+    public System.Drawing.Color TrackColor = System.Drawing.SystemColors.ControlDark;
+    public System.Drawing.Color ThumbColor = System.Drawing.SystemColors.ControlText;
+    public System.Drawing.Color TickColor  = System.Drawing.SystemColors.GrayText;
+    public event EventHandler ValueChanged;
+
+    public ThinSlider() {
+      SetStyle(System.Windows.Forms.ControlStyles.SupportsTransparentBackColor
+             | System.Windows.Forms.ControlStyles.UserPaint
+             | System.Windows.Forms.ControlStyles.AllPaintingInWmPaint
+             | System.Windows.Forms.ControlStyles.OptimizedDoubleBuffer
+             | System.Windows.Forms.ControlStyles.ResizeRedraw
+             | System.Windows.Forms.ControlStyles.Selectable, true);
+      BackColor = System.Drawing.Color.Transparent;
+      TabStop = true;
+      AccessibleRole = System.Windows.Forms.AccessibleRole.Slider;
+    }
+
+    public int Minimum { get { return min; } set { min = value; if (max < min) max = min; Value = val; Invalidate(); } }
+    public int Maximum { get { return max; } set { max = value; if (min > max) min = max; Value = val; Invalidate(); } }
+    public int Value {
+      get { return val; }
+      set {
+        int v = Math.Max(min, Math.Min(max, value));
+        if (v == val) return;
+        val = v; Invalidate();
+        AccessibilityNotifyClients(System.Windows.Forms.AccessibleEvents.ValueChange, -1);
+        var h = ValueChanged; if (h != null) h(this, EventArgs.Empty);
+      }
+    }
+
+    protected override System.Drawing.Size DefaultSize { get { return new System.Drawing.Size(200, 40); } }
+    protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); Height = (int)(Font.Height * 2.1); }
+    protected override void OnCreateControl() { base.OnCreateControl(); Height = (int)(Font.Height * 2.1); }
+
+    int Pad   { get { return Math.Max(6, Font.Height / 2); } }
+    int ThumbW { get { return Math.Max(7, Font.Height * 2 / 5); } }
+    int ThumbH { get { return Math.Max(14, Font.Height); } }
+    int TrackY { get { return Math.Max(ThumbH / 2 + 2, Height / 3); } }
+    float XFor(int v) {
+      int span = Math.Max(1, max - min);
+      return Pad + (float)(v - min) / span * (Width - 2 * Pad);
+    }
+    int ValueAt(int x) {
+      double f = (x - Pad) / (double)Math.Max(1, Width - 2 * Pad);
+      return min + (int)Math.Round(Math.Max(0, Math.Min(1, f)) * (max - min));
+    }
+
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) {
+      var g = e.Graphics;
+      int ty = TrackY, x0 = Pad, x1 = Width - Pad;
+      int th = Math.Max(3, Font.Height / 6);
+      using (var p = new System.Drawing.Pen(TrackColor)) g.DrawRectangle(p, x0, ty - th / 2, x1 - x0, th);
+      if (TickFrequency > 0) using (var b = new System.Drawing.SolidBrush(TickColor)) {
+        int dot = Math.Max(1, Font.Height / 12), tyk = ty + ThumbH / 2 + 3;
+        for (int v = min; v <= max; v += TickFrequency) g.FillRectangle(b, XFor(v) - dot / 2f, tyk, dot, dot);
+        if ((max - min) % TickFrequency != 0) g.FillRectangle(b, XFor(max) - dot / 2f, tyk, dot, dot);
+      }
+      float cx = XFor(val);
+      var r = new System.Drawing.RectangleF(cx - ThumbW / 2f, ty - ThumbH / 2f, ThumbW, ThumbH);
+      using (var b = new System.Drawing.SolidBrush(ThumbColor)) g.FillRectangle(b, r);
+      if (Focused && ShowFocusCues) {
+        var fr = System.Drawing.Rectangle.Round(r); fr.Inflate(3, 3);
+        using (var p = new System.Drawing.Pen(ThumbColor) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dot }) g.DrawRectangle(p, fr);
+      }
+    }
+
+    protected override bool IsInputKey(System.Windows.Forms.Keys k) {
+      switch (k & System.Windows.Forms.Keys.KeyCode) {
+        case System.Windows.Forms.Keys.Left: case System.Windows.Forms.Keys.Right:
+        case System.Windows.Forms.Keys.Up:   case System.Windows.Forms.Keys.Down:
+        case System.Windows.Forms.Keys.PageUp: case System.Windows.Forms.Keys.PageDown:
+        case System.Windows.Forms.Keys.Home: case System.Windows.Forms.Keys.End: return true;
+      }
+      return base.IsInputKey(k);
+    }
+    protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e) {
+      switch (e.KeyCode) {
+        case System.Windows.Forms.Keys.Left:  case System.Windows.Forms.Keys.Down:     Value = val - SmallChange; break;
+        case System.Windows.Forms.Keys.Right: case System.Windows.Forms.Keys.Up:       Value = val + SmallChange; break;
+        case System.Windows.Forms.Keys.PageDown: Value = val - LargeChange; break;
+        case System.Windows.Forms.Keys.PageUp:   Value = val + LargeChange; break;
+        case System.Windows.Forms.Keys.Home: Value = min; break;
+        case System.Windows.Forms.Keys.End:  Value = max; break;
+        default: base.OnKeyDown(e); return;
+      }
+      e.Handled = true;
+    }
+    protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e) {
+      base.OnMouseDown(e);
+      if (e.Button != System.Windows.Forms.MouseButtons.Left) return;
+      Focus(); dragging = true; Capture = true; Value = ValueAt(e.X);
+    }
+    protected override void OnMouseMove(System.Windows.Forms.MouseEventArgs e) {
+      base.OnMouseMove(e);
+      if (dragging) Value = ValueAt(e.X);
+    }
+    protected override void OnMouseUp(System.Windows.Forms.MouseEventArgs e) {
+      base.OnMouseUp(e); dragging = false; Capture = false;
+    }
+    protected override void OnMouseWheel(System.Windows.Forms.MouseEventArgs e) {
+      base.OnMouseWheel(e);
+      Value = val + (e.Delta > 0 ? SmallChange : -SmallChange);
+    }
+    protected override void OnGotFocus(EventArgs e)  { base.OnGotFocus(e);  Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+    protected override System.Windows.Forms.AccessibleObject CreateAccessibilityInstance() { return new Acc(this); }
+    class Acc : System.Windows.Forms.Control.ControlAccessibleObject {
+      readonly ThinSlider s;
+      public Acc(ThinSlider o) : base(o) { s = o; }
+      public override string Value { get { return s.Value.ToString(); } set { } }
+      public override System.Windows.Forms.AccessibleRole Role { get { return System.Windows.Forms.AccessibleRole.Slider; } }
+    }
   }
 }
 "@
@@ -572,7 +822,7 @@ function New-AutoLabel([string]$text) {
 }
 
 function New-GuideSlider([int]$min, [int]$max, [int]$small, [int]$large, [double]$fs) {
-    $t = New-Object System.Windows.Forms.TrackBar
+    $t = New-Object ReadingGuide.ThinSlider
     $t.Width = [int]($fs * 30)
     $t.Minimum = $min; $t.Maximum = $max
     $t.TickFrequency = $large; $t.SmallChange = $small; $t.LargeChange = $large
@@ -627,12 +877,26 @@ function Set-ControlTheme($c, [bool]$dark, $P) {
     } elseif ($c -is [System.Windows.Forms.NumericUpDown]) {
         $c.BorderStyle = if ($dark) { [System.Windows.Forms.BorderStyle]::FixedSingle } else { [System.Windows.Forms.BorderStyle]::Fixed3D }
         $c.BackColor = $P.input; $c.ForeColor = $P.fore
-    } elseif ($c -is [System.Windows.Forms.TrackBar]) {
-        $c.BackColor = $P.back
+    } elseif ($c -is [ReadingGuide.ThinSlider]) {
+        $c.TrackColor = $P.border; $c.ThumbColor = $P.fore; $c.TickColor = $P.dim
+        $c.Invalidate()
     } elseif ($c -is [System.Windows.Forms.Label]) {
+        $c.BackColor = [System.Drawing.Color]::Transparent
         $c.ForeColor = if ($c.Name -eq 'dim') { $P.dim } else { $P.fore }
+    } elseif ($c -is [ReadingGuide.RhomboPanel]) {
+        # The backdrop: solid panel color with the dim figure on top.
+        # High contrast keeps the panel plain.
+        $c.BackColor = $P.back; $c.ForeColor = $P.fore
+        $c.ShowFigure = -not [System.Windows.Forms.SystemInformation]::HighContrast
+    } elseif ($c -is [System.Windows.Forms.FlowLayoutPanel] -or
+              $c -is [System.Windows.Forms.CheckBox] -or
+              $c -is [System.Windows.Forms.RadioButton]) {
+        # rows, check boxes, radio buttons: see-through, so the figure
+        # behind them shows
+        $c.BackColor = [System.Drawing.Color]::Transparent; $c.ForeColor = $P.fore
     } else {
-        # panels, check boxes, radio buttons
+        # anything else (e.g. the text box inside a number box) can't be
+        # see-through - Windows refuses - so it keeps the solid color
         $c.BackColor = $P.back; $c.ForeColor = $P.fore
     }
     foreach ($k in $c.Controls) { Set-ControlTheme $k $dark $P }
@@ -680,8 +944,8 @@ function Update-PanelTheme {
 
 function Build-SettingsForm {
     $fs = [double]$script:S.panelFontSize
-    $SF = New-Object System.Windows.Forms.Form
-    $SF.Text            = 'ReadingGuide'
+    $SF = New-Object ReadingGuide.CompositedForm
+    $SF.Text            = 'rhombo-ReadGuide'
     $SF.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
     $SF.StartPosition   = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $SF.AutoSize        = $true
@@ -690,7 +954,9 @@ function Build-SettingsForm {
     $SF.MaximizeBox     = $false
     $SF.Font            = New-Object System.Drawing.Font 'Segoe UI', ([single]$fs)
 
-    $stack = New-Object System.Windows.Forms.FlowLayoutPanel
+    # The stack is the panel's whole client area, and it draws the slow
+    # wireframe rhombohedron behind everything (see RhomboPanel above).
+    $stack = New-Object ReadingGuide.RhomboPanel
     $stack.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
     $stack.WrapContents  = $false
     $stack.AutoSize      = $true

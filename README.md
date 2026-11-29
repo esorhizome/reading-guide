@@ -1,5 +1,7 @@
 # ReadingGuide
 
+<img src="logo/rhombo-ReadGuide-512.png" alt="The rhombo-ReadGuide logo: a rhombohedron with violet upper faces and yellow lower faces" width="96">
+
 The digital version of laying a thin cut of paper against the line you are
 reading, so your eyes never lose their place.
 
@@ -85,6 +87,11 @@ day/night setting:
 It changes live (within a couple of seconds) while the panel is open. With a
 Windows high-contrast theme on, the panel always uses your high-contrast
 colors instead.
+
+Behind the panel (titled **rhombo-ReadGuide**), a large, very dim wireframe
+golden rhombohedron, lying on its side, turns slowly — about one turn a minute — just a few shades
+off the background. It holds still when Windows' *Show animations* setting is
+off, and it's left out entirely in high contrast.
 
 ## Staying on screen
 
